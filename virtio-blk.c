@@ -16,6 +16,7 @@
 #include "virtio.h"
 
 #define DISK_BLK_SIZE 512
+#define VIRTIO_BLK_ID_BYTES 20
 
 #define VBLK_DEV_CNT_MAX 1
 
@@ -196,31 +197,56 @@ static int virtio_blk_desc_handler(virtio_blk_state_t *vblk,
     uint64_t sector = header->sector;
     uint8_t *status = (uint8_t *) ((uintptr_t) vblk->ram + vq_desc[2].addr);
 
-    /* Check sector index and data length are valid */
+    /* An unwritten data buffer leaves a gap before the status byte. */
+    bool data_writable = vq_desc[1].flags & VIRTIO_DESC_F_WRITE;
+    *plen = data_writable && vq_desc[1].len ? 0 : sizeof(*status);
+
+    /* Check the data direction and disk range before copying. */
     uint64_t disk_size = (uint64_t) PRIV(vblk)->capacity * DISK_BLK_SIZE;
     uint64_t offset = sector * DISK_BLK_SIZE;
-    if (sector >= PRIV(vblk)->capacity || vq_desc[1].len > disk_size - offset) {
-        *status = VIRTIO_BLK_S_IOERR;
-        return -1;
+    if (type == VIRTIO_BLK_T_IN || type == VIRTIO_BLK_T_OUT) {
+        if (data_writable != (type == VIRTIO_BLK_T_IN) ||
+            sector >= PRIV(vblk)->capacity ||
+            vq_desc[1].len > disk_size - offset) {
+            *status = VIRTIO_BLK_S_IOERR;
+            return 0;
+        }
     }
 
     /* Process the data */
     switch (type) {
     case VIRTIO_BLK_T_IN:
         virtio_blk_read_handler(vblk, sector, vq_desc[1].addr, vq_desc[1].len);
+        *plen = vq_desc[1].len + sizeof(*status);
         break;
     case VIRTIO_BLK_T_OUT:
         virtio_blk_write_handler(vblk, sector, vq_desc[1].addr, vq_desc[1].len);
         break;
-    default:
-        fprintf(stderr, "unsupported virtio-blk operation!\n");
+    case VIRTIO_BLK_T_GET_ID: {
+        uint32_t len = MIN(vq_desc[1].len, VIRTIO_BLK_ID_BYTES);
+        if (!data_writable || vq_desc[1].addr > RAM_SIZE - len) {
+            *status = VIRTIO_BLK_S_IOERR;
+            return 0;
+        }
+
+        /* semu has no configured serial. Return a NUL-padded empty ID. */
+        memset((uint8_t *) vblk->ram + vq_desc[1].addr, 0, len);
+        *plen = len + (len == vq_desc[1].len ? sizeof(*status) : 0);
+        break;
+    }
+    default: {
+        static bool warned;
+        if (!warned) {
+            fprintf(stderr, "virtio-blk: unsupported request type %u\n", type);
+            warned = true;
+        }
         *status = VIRTIO_BLK_S_UNSUPP;
-        return -1;
+        return 0;
+    }
     }
 
     /* Return the device status */
     *status = VIRTIO_BLK_S_OK;
-    *plen = vq_desc[1].len;
 
     return 0;
 }
